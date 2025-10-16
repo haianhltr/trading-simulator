@@ -1,0 +1,134 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    environment:
+      POSTGRES_DB: trading_signals
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mock-server:
+    build: ./mock_server
+    ports:
+      - "8000:8000"
+    environment:
+      - TICK_RATE=10
+      - BUFFER_SIZE=1000
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  collector:
+    build: ./collector
+    environment:
+      - MOCK_WS_URL=ws://mock-server:8000/ws
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=collector_role
+      - DB_PASSWORD=collector_pass
+    depends_on:
+      - postgres
+      - mock-server
+    restart: unless-stopped
+
+  bar-agg:
+    build: ./bar_aggregator
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=analytics_role
+      - DB_PASSWORD=analytics_pass
+      - POLL_INTERVAL_MS=100
+    depends_on:
+      - postgres
+      - collector
+    restart: unless-stopped
+
+  median-worker:
+    build: ./median_worker
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=analytics_role
+      - DB_PASSWORD=analytics_pass
+      - K_WINDOWS=5,10,30,60
+    depends_on:
+      - postgres
+      - bar-agg
+    restart: unless-stopped
+
+  features-worker:
+    build: ./features_worker
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=analytics_role
+      - DB_PASSWORD=analytics_pass
+      - PRIMARY_K_WINDOW=10
+    depends_on:
+      - postgres
+      - median-worker
+    restart: unless-stopped
+
+  scorer:
+    build: ./scorer
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=analytics_role
+      - DB_PASSWORD=analytics_pass
+      - WEIGHT_Z_SLOPE=1.0
+      - WEIGHT_Z_VOLUME=0.3
+      - WEIGHT_VOLATILITY=0.5
+    depends_on:
+      - postgres
+      - features-worker
+    restart: unless-stopped
+
+  executor:
+    build: ./executor
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=analytics_role
+      - DB_PASSWORD=analytics_pass
+      - THRESHOLD_STRONG=2.0
+      - THRESHOLD_MEDIUM=1.0
+      - THRESHOLD_WEAK=0.5
+      - COOLDOWN_SECONDS=5
+    depends_on:
+      - postgres
+      - scorer
+    restart: unless-stopped
+
+  api-ui:
+    build: ./api_ui
+    ports:
+      - "8080:8080"
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=trading_signals
+      - DB_USER=api_role
+      - DB_PASSWORD=api_pass
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
